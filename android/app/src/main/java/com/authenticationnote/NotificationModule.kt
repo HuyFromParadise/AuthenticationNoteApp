@@ -15,8 +15,23 @@ class NotificationModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
     companion object {
-        private const val CHANNEL_ID = "foreground_notifications"
+        const val CHANNEL_ID = "foreground_notifications"
         private const val CHANNEL_NAME = "Foreground Notifications"
+
+        fun ensureNotificationChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager =
+                    context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Notifications for note reminders and new notes"
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
     }
 
     override fun getName(): String = "NotificationModule"
@@ -27,17 +42,8 @@ class NotificationModule(private val reactContext: ReactApplicationContext) :
         val manager =
             context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-        // Create notification channel for Android 8.0+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                CHANNEL_NAME,
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Notifications received while the app is open"
-            }
-            manager.createNotificationChannel(channel)
-        }
+        // Ensure notification channel exists for Android 8.0+
+        ensureNotificationChannel(context)
 
         // Open MainActivity when notification is tapped
         val intent = Intent(context, MainActivity::class.java).apply {

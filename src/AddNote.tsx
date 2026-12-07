@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -11,17 +11,20 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { ArrowLeft, Check } from 'lucide-react-native';
+import { ArrowLeft, BellRing, Check, Trash2 } from 'lucide-react-native';
 import {
   addDoc,
   collection,
+  doc,
   getFirestore,
+  serverTimestamp,
+  updateDoc,
 } from '@react-native-firebase/firestore';
+import { requestNotificationPermission } from './services/notificationService';
 import {
-  displayNotification,
-  requestNotificationPermission,
-} from './services/notificationService';
-import { getMessaging } from '@react-native-firebase/messaging';
+  computeNextReminderPayload,
+  ReminderMode,
+} from './services/reminderUtils';
 
 export const NOTE_COLORS = [
   '#B8F2C2',
@@ -40,47 +43,131 @@ export interface NoteDraft {
   color: string;
 }
 
+export interface EditableNote extends NoteDraft {
+  id: string;
+  userId?: string;
+  reminderTime?: number | null;
+  reminderSent?: boolean;
+}
+
+const PRESET_OPTIONS: { label: string; minutes: number }[] = [
+  { label: '1 min', minutes: 1 },
+  { label: '5 min', minutes: 5 },
+  { label: '15 min', minutes: 15 },
+  { label: '1 hour', minutes: 60 },
+  { label: '1 day', minutes: 60 * 24 },
+];
+
 interface AddNoteProps {
   initialColor?: string;
+  existingNote?: EditableNote | null;
   onCancel: () => void;
+  onDelete?: (id: string) => void;
   uid: string;
 }
 
-const AddNote = ({ initialColor = NOTE_COLORS[0], onCancel, uid }: AddNoteProps) => {
-  const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
-  const [color, setColor] = useState(initialColor);
+const AddNote = ({
+  initialColor = NOTE_COLORS[0],
+  existingNote = null,
+  onCancel,
+  onDelete,
+  uid,
+}: AddNoteProps) => {
+  const hasExistingReminder = typeof existingNote?.reminderTime === 'number';
+
+  const [title, setTitle] = useState(existingNote?.title ?? '');
+  const [description, setDescription] = useState(
+    existingNote?.description ?? '',
+  );
+  const [color, setColor] = useState(existingNote?.color ?? initialColor);
+  const [reminderMode, setReminderMode] = useState<ReminderMode>(
+    hasExistingReminder ? 'keep' : 'none',
+  );
+  const [presetMinutes, setPresetMinutes] = useState<number | null>(null);
+  const [customMinutesText, setCustomMinutesText] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const savingRef = useRef(false);
+
+  useEffect(() => {
+    const hasRem = typeof existingNote?.reminderTime === 'number';
+    setTitle(existingNote?.title ?? '');
+    setDescription(existingNote?.description ?? '');
+    setColor(existingNote?.color ?? initialColor);
+    setReminderMode(hasRem ? 'keep' : 'none');
+    setPresetMinutes(null);
+    setCustomMinutesText('');
+  }, [existingNote, initialColor]);
 
   const canSave = title.trim().length > 0 || description.trim().length > 0;
 
-  const sendNotification = async (noteTitle: string, noteBody: string) => {
-    const hasPermission = await requestNotificationPermission();
-    if (!hasPermission) return;
-
-    displayNotification(
-      noteTitle || 'New Note Added',
-      noteBody || 'Your note has been saved.',
-    );
-  };
+  const previewPayload = computeNextReminderPayload(reminderMode, {
+    existingReminderTime: existingNote?.reminderTime,
+    existingReminderSent: existingNote?.reminderSent,
+    presetMinutes,
+    customMinutesText,
+  });
 
   const handleSave = async () => {
-    if (!canSave || !uid) {
+    if (!canSave || !uid || savingRef.current) {
       return;
     }
 
+    const nextReminder = computeNextReminderPayload(reminderMode, {
+      existingReminderTime: existingNote?.reminderTime,
+      existingReminderSent: existingNote?.reminderSent,
+      presetMinutes,
+      customMinutesText,
+    });
+
+    if (nextReminder.error) {
+      Alert.alert('Invalid reminder', nextReminder.error);
+      return;
+    }
+
+    savingRef.current = true;
+    setIsSaving(true);
     try {
+      await requestNotificationPermission();
       const db = getFirestore();
-      await addDoc(collection(db, 'notes', uid, 'userNotes'), {
-        title: title.trim(),
-        description: description.trim(),
-        color: color,
-      });
-      await sendNotification(title.trim(), description.trim());
-      Alert.alert('Add note successfully');
+
+      if (existingNote) {
+        const updatePayload: Record<string, unknown> = {
+          title: title.trim(),
+          description: description.trim(),
+          color,
+          updatedAt: serverTimestamp(),
+        };
+        if (reminderMode !== 'keep') {
+          updatePayload.reminderTime = nextReminder.reminderTime;
+          updatePayload.reminderSent = nextReminder.reminderSent;
+        }
+        await updateDoc(
+          doc(db, 'notes', uid, 'userNotes', existingNote.id),
+          updatePayload,
+        );
+        Alert.alert('Note updated successfully');
+      } else {
+        await addDoc(collection(db, 'notes', uid, 'userNotes'), {
+          title: title.trim(),
+          description: description.trim(),
+          color,
+          userId: uid,
+          reminderTime: nextReminder.reminderTime,
+          reminderSent: false,
+          createdAt: serverTimestamp(),
+        });
+        Alert.alert('Add note successfully');
+      }
       onCancel();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      Alert.alert('Failed to add note', message);
+      Alert.alert(
+        existingNote ? 'Failed to update note' : 'Failed to add note',
+        message,
+      );
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
     }
   };
 
@@ -99,17 +186,34 @@ const AddNote = ({ initialColor = NOTE_COLORS[0], onCancel, uid }: AddNoteProps)
             <ArrowLeft size={22} color="#111" />
           </TouchableOpacity>
 
-          <Text style={styles.headerTitle}>New Note</Text>
+          <Text style={styles.headerTitle}>
+            {existingNote ? 'Note Details' : 'New Note'}
+          </Text>
 
-          <TouchableOpacity
-            style={[styles.saveButton, !canSave && styles.saveButtonDisabled]}
-            onPress={handleSave}
-            disabled={!canSave}
-            accessibilityLabel="Save note"
-          >
-            <Check size={18} color="#fff" />
-            <Text style={styles.saveText}>Save</Text>
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            {existingNote && onDelete && (
+              <TouchableOpacity
+                style={styles.deleteButton}
+                onPress={() => onDelete(existingNote.id)}
+                accessibilityLabel="Delete note"
+              >
+                <Trash2 size={18} color="#b91c1c" />
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity
+              style={[
+                styles.saveButton,
+                (!canSave || isSaving) && styles.saveButtonDisabled,
+              ]}
+              onPress={handleSave}
+              disabled={!canSave || isSaving}
+              accessibilityLabel="Save note"
+            >
+              <Check size={18} color="#fff" />
+              <Text style={styles.saveText}>Save</Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         <ScrollView
@@ -162,6 +266,124 @@ const AddNote = ({ initialColor = NOTE_COLORS[0], onCancel, uid }: AddNoteProps)
               })}
             </View>
           </View>
+
+          <View style={styles.colorSection}>
+            <View style={styles.reminderHeader}>
+              <BellRing size={16} color="rgba(0,0,0,0.55)" />
+              <Text style={styles.colorLabel}>Reminder</Text>
+            </View>
+            <View style={styles.swatchRow}>
+              {hasExistingReminder && (
+                <TouchableOpacity
+                  onPress={() => setReminderMode('keep')}
+                  style={[
+                    styles.reminderChip,
+                    reminderMode === 'keep' && styles.reminderChipSelected,
+                  ]}
+                  accessibilityLabel="Set reminder Keep current"
+                >
+                  <Text
+                    style={[
+                      styles.reminderChipText,
+                      reminderMode === 'keep' && styles.reminderChipTextSelected,
+                    ]}
+                  >
+                    Keep current
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                onPress={() => {
+                  setReminderMode('none');
+                  setPresetMinutes(null);
+                }}
+                style={[
+                  styles.reminderChip,
+                  reminderMode === 'none' && styles.reminderChipSelected,
+                ]}
+                accessibilityLabel="Set reminder None"
+              >
+                <Text
+                  style={[
+                    styles.reminderChipText,
+                    reminderMode === 'none' && styles.reminderChipTextSelected,
+                  ]}
+                >
+                  None
+                </Text>
+              </TouchableOpacity>
+
+              {PRESET_OPTIONS.map(option => {
+                const selected =
+                  reminderMode === 'preset' && presetMinutes === option.minutes;
+
+                return (
+                  <TouchableOpacity
+                    key={option.label}
+                    onPress={() => {
+                      setReminderMode('preset');
+                      setPresetMinutes(option.minutes);
+                    }}
+                    style={[
+                      styles.reminderChip,
+                      selected && styles.reminderChipSelected,
+                    ]}
+                    accessibilityLabel={`Set reminder ${option.label}`}
+                  >
+                    <Text
+                      style={[
+                        styles.reminderChipText,
+                        selected && styles.reminderChipTextSelected,
+                      ]}
+                    >
+                      {option.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+
+              <TouchableOpacity
+                onPress={() => setReminderMode('custom')}
+                style={[
+                  styles.reminderChip,
+                  reminderMode === 'custom' && styles.reminderChipSelected,
+                ]}
+                accessibilityLabel="Set reminder Custom"
+              >
+                <Text
+                  style={[
+                    styles.reminderChipText,
+                    reminderMode === 'custom' && styles.reminderChipTextSelected,
+                  ]}
+                >
+                  Custom
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {reminderMode === 'custom' && (
+              <TextInput
+                value={customMinutesText}
+                onChangeText={setCustomMinutesText}
+                placeholder="Minutes from now (e.g. 2)"
+                placeholderTextColor="rgba(0,0,0,0.35)"
+                keyboardType="numeric"
+                style={styles.customInput}
+                accessibilityLabel="Custom reminder minutes"
+              />
+            )}
+
+            {!previewPayload.error &&
+              typeof previewPayload.reminderTime === 'number' && (
+                <Text style={styles.reminderPreview}>
+                  {previewPayload.reminderSent
+                    ? 'Reminder sent at '
+                    : 'Reminds at '}
+                  {new Date(previewPayload.reminderTime).toLocaleString()}
+                </Text>
+              )}
+          </View>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -197,6 +419,19 @@ const styles = StyleSheet.create({
     fontSize: 17,
     fontWeight: '700',
     color: '#111',
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  deleteButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: '#fee2e2',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   saveButton: {
     flexDirection: 'row',
@@ -269,6 +504,43 @@ const styles = StyleSheet.create({
   },
   swatchSelected: {
     borderColor: '#111',
+  },
+  reminderHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  reminderChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+    backgroundColor: '#F4F4F5',
+    borderWidth: 2,
+    borderColor: 'transparent',
+  },
+  reminderChipSelected: {
+    borderColor: '#111',
+    backgroundColor: '#fff',
+  },
+  reminderChipText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: 'rgba(0,0,0,0.55)',
+  },
+  reminderChipTextSelected: {
+    color: '#111',
+  },
+  customInput: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: '#F4F4F5',
+    fontSize: 14,
+    color: '#111',
+  },
+  reminderPreview: {
+    fontSize: 13,
+    color: 'rgba(0,0,0,0.55)',
   },
 });
 

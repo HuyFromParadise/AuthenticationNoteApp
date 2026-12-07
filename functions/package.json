@@ -1,0 +1,25 @@
+{
+  "name": "functions",
+  "description": "Cloud Functions for AuthenticationNote: scheduled note reminders and new-note notifications via FCM",
+  "scripts": {
+    "lint": "eslint .",
+    "serve": "firebase emulators:start --only functions",
+    "shell": "firebase functions:shell",
+    "start": "npm run shell",
+    "deploy": "firebase deploy --only functions",
+    "logs": "firebase functions:log",
+    "worker": "node localRunner.js"
+  },
+  "engines": {
+    "node": "20"
+  },
+  "main": "index.js",
+  "dependencies": {
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.3.0"
+  },
+  "devDependencies": {
+    "eslint": "^8.15.0"
+  },
+  "private": true
+}
